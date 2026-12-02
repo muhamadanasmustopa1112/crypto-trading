@@ -1,0 +1,15 @@
+[Unit]
+Description=Crypto Spot Desk (Dry-Run Trading Bot + Web UI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/anas/projects/crypto-trading-bot/backend
+ExecStart=/home/anas/projects/crypto-trading-bot/backend/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

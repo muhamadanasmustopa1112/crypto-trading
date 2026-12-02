@@ -1,0 +1,101 @@
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional
+
+import ccxt
+import httpx
+import pandas as pd
+
+
+class BinancePublicClient:
+    """Public market data client for Binance Spot (no API key required)."""
+
+    def __init__(self) -> None:
+        self.exchange = ccxt.binance(
+            {
+                "enableRateLimit": True,
+                "options": {"defaultType": "spot"},
+            }
+        )
+
+    def fetch_ohlcv_df(self, symbol: str, timeframe: str = "15m", limit: int = 250) -> pd.DataFrame:
+        raw = self.exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
+        if not raw:
+            raise ValueError(f"Empty OHLCV returned for {symbol} ({timeframe})")
+        df = pd.DataFrame(raw, columns=["timestamp", "open", "high", "low", "close", "volume"])
+        df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+        return df
+
+    def fetch_historical_ohlcv_df(
+        self,
+        symbol: str,
+        timeframe: str = "1h",
+        days: int = 90,
+        max_candles: int = 4000,
+    ) -> pd.DataFrame:
+        tf_ms = int(self.exchange.parse_timeframe(timeframe) * 1000)
+        now_ms = int(self.exchange.milliseconds())
+        # Add warmup bars (215 bars) before the requested window so EMA200/RSI14 are ready from bar 0
+        warmup_ms = 215 * tf_ms
+        since_ms = now_ms - int(days * 86_400_000) - warmup_ms
+
+        all_rows: List[List[Any]] = []
+        cursor = since_ms
+        while len(all_rows) < max_candles:
+            batch = self.exchange.fetch_ohlcv(symbol, timeframe=timeframe, since=cursor, limit=1000)
+            if not batch:
+                break
+            all_rows.extend(batch)
+            last_ts = int(batch[-1][0])
+            if len(batch) < 1000 or last_ts >= now_ms - tf_ms:
+                break
+            next_cursor = last_ts + tf_ms
+            if next_cursor <= cursor:
+                break
+            cursor = next_cursor
+
+        if not all_rows:
+            raise ValueError(f"Empty historical OHLCV returned for {symbol} ({timeframe}, {days}d)")
+
+        df = pd.DataFrame(all_rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
+        df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+        df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+        return df
+
+    def fetch_tickers(self, symbols: List[str]) -> Dict[str, Dict[str, Any]]:
+        tickers = self.exchange.fetch_tickers(symbols)
+        result: Dict[str, Dict[str, Any]] = {}
+        for sym in symbols:
+            if sym in tickers and tickers[sym].get("last") is not None:
+                result[sym] = {
+                    "symbol": sym,
+                    "last": float(tickers[sym]["last"]),
+                    "percentage": float(tickers[sym].get("percentage") or 0.0),
+                    "quoteVolume": float(tickers[sym].get("quoteVolume") or 0.0),
+                }
+        return result
+
+    def fetch_last_price(self, symbol: str) -> float:
+        ticker = self.exchange.fetch_ticker(symbol)
+        last = ticker.get("last")
+        if last is None:
+            raise ValueError(f"Missing last price for {symbol}")
+        return float(last)
+
+
+def fetch_binance_funding_rates(symbols: Optional[List[str]] = None) -> Dict[str, float]:
+    """Best-effort fetch of latest perpetual funding rates from Binance public fapi."""
+    targets = symbols or ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+    rates: Dict[str, float] = {}
+    try:
+        with httpx.Client(timeout=8.0) as client:
+            resp = client.get("https://fapi.binance.com/fapi/v1/premiumIndex")
+            resp.raise_for_status()
+            data = resp.json()
+            by_sym = {row["symbol"]: float(row["lastFundingRate"]) for row in data if "symbol" in row and "lastFundingRate" in row}
+            for s in targets:
+                if s in by_sym:
+                    rates[s] = by_sym[s]
+    except Exception:
+        return {}
+    return rates

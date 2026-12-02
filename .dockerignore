@@ -1,0 +1,16 @@
+.git
+.gitignore
+README.md
+start.sh
+install-service.sh
+deploy/
+
+backend/.venv
+backend/.env
+backend/data
+backend/tests
+backend/.pytest_cache
+backend/**/__pycache__
+
+frontend/node_modules
+frontend/dist

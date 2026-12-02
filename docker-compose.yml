@@ -1,0 +1,50 @@
+services:
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: crypto-spot-bot
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env
+    environment:
+      - DATABASE_PATH=/app/backend/data/trading_bot.db
+      - TZ=Asia/Jakarta
+    volumes:
+      - ./backend/data:/app/backend/data
+    expose:
+      - "8000"
+    mem_limit: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    image: caddy:2.8-alpine
+    container_name: crypto-spot-caddy
+    restart: unless-stopped
+    depends_on:
+      bot:
+        condition: service_healthy
+    env_file:
+      - ./deploy/.env.caddy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  caddy_data:
+  caddy_config:

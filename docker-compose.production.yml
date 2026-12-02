@@ -1,0 +1,20 @@
+services:
+  bot:
+    image: ${IMAGE:-ghcr.io/muhamadanasmustopa1112/crypto-trading:latest}
+    container_name: crypto-spot-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - DATABASE_PATH=/app/backend/data/trading_bot.db
+      - TZ=Asia/Jakarta
+    ports:
+      - "${BOT_PORT:-18420}:8000"
+    volumes:
+      - ./data:/app/backend/data
+    mem_limit: 1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
