@@ -6,6 +6,8 @@ import ccxt
 import httpx
 import pandas as pd
 
+from app.config import settings
+
 
 class BinancePublicClient:
     """Public market data client for Binance Spot (no API key required)."""
@@ -14,9 +16,14 @@ class BinancePublicClient:
         self.exchange = ccxt.binance(
             {
                 "enableRateLimit": True,
-                "options": {"defaultType": "spot"},
+                "options": {
+                    "defaultType": "spot",
+                    # Default also loads futures markets via fapi/dapi, which are geo-blocked too.
+                    "fetchMarkets": {"types": ["spot"]},
+                },
             }
         )
+        self.exchange.urls["api"]["public"] = settings.binance_spot_api_url
 
     def fetch_ohlcv_df(self, symbol: str, timeframe: str = "15m", limit: int = 250) -> pd.DataFrame:
         raw = self.exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)

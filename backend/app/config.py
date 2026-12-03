@@ -21,6 +21,10 @@ class Settings(BaseSettings):
     timeframe: str = "15m"
     loop_interval_seconds: int = 60
 
+    # api.binance.com returns HTTP 451 from restricted regions (e.g. US VPS);
+    # data-api.binance.vision is Binance's public market-data-only mirror.
+    binance_spot_api_url: str = "https://data-api.binance.vision/api/v3"
+
     risk_per_trade_pct: float = 1.0
     max_open_positions: int = 2
     max_daily_loss_pct: float = 2.0
