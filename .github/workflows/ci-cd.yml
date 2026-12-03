@@ -132,14 +132,19 @@ jobs:
             set -euo pipefail
             cd /opt/crypto-spot-bot
 
-            if [ -n "${GHCR_PAT:-}" ]; then
-              printf '%s' "$GHCR_PAT" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
-            fi
-
             IMAGE_LOWER="$(printf '%s' "$IMAGE_RAW" | tr '[:upper:]' '[:lower:]')"
             export IMAGE="$IMAGE_LOWER"
 
-            docker compose -f docker-compose.production.yml pull
+            if [ -n "${GHCR_PAT:-}" ]; then
+              printf '%s' "$GHCR_PAT" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+              docker compose -f docker-compose.production.yml pull
+            else
+              # Public GHCR image: isolate DOCKER_CONFIG so stale/scoped host credentials cannot cause denied errors
+              TMP_DCFG="$(mktemp -d)"
+              trap 'rm -rf "$TMP_DCFG"' EXIT
+              DOCKER_CONFIG="$TMP_DCFG" docker compose -f docker-compose.production.yml pull
+            fi
+
             docker compose -f docker-compose.production.yml up -d --remove-orphans
 
             BOT_PORT="$(grep -E '^BOT_PORT=' .env 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d '[:space:]' || true)"
