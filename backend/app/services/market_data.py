@@ -10,40 +10,52 @@ import pandas as pd
 
 from app.config import settings
 
-# exchangeInfo is ~18 MB; loading it per client instance made every API request take seconds.
-# Markets are loaded once per process and shared across instances, refreshed after the TTL.
+# exchangeInfo is ~18 MB and each new ccxt instance pays for market parsing plus a fresh
+# TLS handshake, which made every API request take seconds. Markets are loaded once per
+# process (refreshed after the TTL) and each worker thread reuses its own ccxt instance,
+# since the sync ccxt/requests session is not guaranteed thread-safe.
 _MARKETS_TTL_SECONDS = 6 * 3600
 _markets_lock = threading.Lock()
 _markets_cache: Optional[Dict[str, Any]] = None
 _markets_loaded_at = 0.0
+_thread_local = threading.local()
+
+
+def _new_exchange() -> ccxt.binance:
+    exchange = ccxt.binance(
+        {
+            "enableRateLimit": True,
+            "options": {
+                "defaultType": "spot",
+                # Default also loads futures markets via fapi/dapi, which are geo-blocked too.
+                "fetchMarkets": {"types": ["spot"]},
+            },
+        }
+    )
+    exchange.urls["api"]["public"] = settings.binance_spot_api_url
+    return exchange
 
 
 class BinancePublicClient:
     """Public market data client for Binance Spot (no API key required)."""
 
     def __init__(self) -> None:
-        self.exchange = ccxt.binance(
-            {
-                "enableRateLimit": True,
-                "options": {
-                    "defaultType": "spot",
-                    # Default also loads futures markets via fapi/dapi, which are geo-blocked too.
-                    "fetchMarkets": {"types": ["spot"]},
-                },
-            }
-        )
-        self.exchange.urls["api"]["public"] = settings.binance_spot_api_url
+        exchange = getattr(_thread_local, "exchange", None)
+        if exchange is None:
+            exchange = _new_exchange()
+            _thread_local.exchange = exchange
+        self.exchange = exchange
 
     def _ensure_markets(self) -> None:
         global _markets_cache, _markets_loaded_at
         with _markets_lock:
-            if _markets_cache is not None and time.time() - _markets_loaded_at < _MARKETS_TTL_SECONDS:
-                if self.exchange.markets is None:
-                    self.exchange.set_markets(_markets_cache)
-                return
-            self.exchange.load_markets(reload=True)
-            _markets_cache = self.exchange.markets
-            _markets_loaded_at = time.time()
+            if _markets_cache is None or time.time() - _markets_loaded_at >= _MARKETS_TTL_SECONDS:
+                self.exchange.load_markets(reload=True)
+                _markets_cache = self.exchange.markets
+                _markets_loaded_at = time.time()
+            elif getattr(self.exchange, "_shared_markets_loaded_at", None) != _markets_loaded_at:
+                self.exchange.set_markets(_markets_cache)
+            self.exchange._shared_markets_loaded_at = _markets_loaded_at
 
     def fetch_ohlcv_df(self, symbol: str, timeframe: str = "15m", limit: int = 250) -> pd.DataFrame:
         self._ensure_markets()
