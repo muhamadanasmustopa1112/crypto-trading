@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+import time
 from typing import Any, Dict, List, Optional
 
 import ccxt
@@ -7,6 +9,13 @@ import httpx
 import pandas as pd
 
 from app.config import settings
+
+# exchangeInfo is ~18 MB; loading it per client instance made every API request take seconds.
+# Markets are loaded once per process and shared across instances, refreshed after the TTL.
+_MARKETS_TTL_SECONDS = 6 * 3600
+_markets_lock = threading.Lock()
+_markets_cache: Optional[Dict[str, Any]] = None
+_markets_loaded_at = 0.0
 
 
 class BinancePublicClient:
@@ -25,7 +34,19 @@ class BinancePublicClient:
         )
         self.exchange.urls["api"]["public"] = settings.binance_spot_api_url
 
+    def _ensure_markets(self) -> None:
+        global _markets_cache, _markets_loaded_at
+        with _markets_lock:
+            if _markets_cache is not None and time.time() - _markets_loaded_at < _MARKETS_TTL_SECONDS:
+                if self.exchange.markets is None:
+                    self.exchange.set_markets(_markets_cache)
+                return
+            self.exchange.load_markets(reload=True)
+            _markets_cache = self.exchange.markets
+            _markets_loaded_at = time.time()
+
     def fetch_ohlcv_df(self, symbol: str, timeframe: str = "15m", limit: int = 250) -> pd.DataFrame:
+        self._ensure_markets()
         raw = self.exchange.fetch_ohlcv(symbol, timeframe=timeframe, limit=limit)
         if not raw:
             raise ValueError(f"Empty OHLCV returned for {symbol} ({timeframe})")
@@ -40,6 +61,7 @@ class BinancePublicClient:
         days: int = 90,
         max_candles: int = 4000,
     ) -> pd.DataFrame:
+        self._ensure_markets()
         tf_ms = int(self.exchange.parse_timeframe(timeframe) * 1000)
         now_ms = int(self.exchange.milliseconds())
         # Add warmup bars (215 bars) before the requested window so EMA200/RSI14 are ready from bar 0
@@ -70,6 +92,7 @@ class BinancePublicClient:
         return df
 
     def fetch_tickers(self, symbols: List[str]) -> Dict[str, Dict[str, Any]]:
+        self._ensure_markets()
         tickers = self.exchange.fetch_tickers(symbols)
         result: Dict[str, Dict[str, Any]] = {}
         for sym in symbols:
@@ -83,6 +106,7 @@ class BinancePublicClient:
         return result
 
     def fetch_last_price(self, symbol: str) -> float:
+        self._ensure_markets()
         ticker = self.exchange.fetch_ticker(symbol)
         last = ticker.get("last")
         if last is None:
