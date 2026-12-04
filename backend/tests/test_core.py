@@ -402,3 +402,182 @@ def test_dashboard_basic_auth_middleware(tmp_path: Path, monkeypatch) -> None:
 
     good_token = base64.b64encode(b"admin:super-secret-pass").decode("ascii")
     assert client.get("/api/settings", headers={"Authorization": f"Basic {good_token}"}).status_code == 200
+
+
+def test_funding_rate_falls_back_to_okx_when_binance_blocked(monkeypatch) -> None:
+    from app.services import market_data
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, params=None):
+            if "fapi.binance.com" in url:
+                raise RuntimeError("HTTP 451 geo-blocked")
+            raise AssertionError(f"Unexpected URL {url}")
+
+    monkeypatch.setattr(market_data.httpx, "Client", FakeClient)
+    monkeypatch.setattr(
+        market_data,
+        "fetch_okx_funding_rates",
+        lambda syms: {"BTCUSDT": 0.0001, "ETHUSDT": 0.00008},
+    )
+
+    rates = market_data.fetch_binance_funding_rates(["BTCUSDT", "ETHUSDT"])
+    assert rates == {"BTCUSDT": 0.0001, "ETHUSDT": 0.00008}
+
+
+def test_strategy_v3_short_signal_grading_and_htf_filter() -> None:
+    # Construct synthetic bear market (>210 bars) with pullback & bearish continuation (RSI ~42-50)
+    n = 260
+    t = np.arange(n, dtype=float)
+    base = 260.0 - 0.35 * t + 2.0 * np.sin(t * 0.4)
+    anchor = base[-10]
+    base[-10:] = [
+        anchor - 1.0,
+        anchor - 1.6,
+        anchor - 0.9,
+        anchor - 0.1,
+        anchor + 0.8,
+        anchor + 1.3,
+        anchor + 0.9,
+        anchor + 0.5,
+        anchor - 0.1,
+        anchor - 0.8,
+    ]
+    df = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2026-01-01", periods=n, freq="1h", tz="UTC"),
+            "open": base + 0.3,
+            "high": base + 0.9,
+            "low": base - 0.9,
+            "close": base,
+            "volume": np.full(n, 1200.0),
+        }
+    )
+
+    # Bearish HTF aligns -> SELL emitted with grade & risk_multiplier
+    htf_bear = pd.DataFrame({"close": np.linspace(300.0, 200.0, 70)})
+    sig = evaluate_spot_entry("BTC/USDT", df, allow_short=True, htf_df=htf_bear)
+    assert sig["signal"] == "SELL", f"Unexpected non-SELL: {sig}"
+    assert sig["take_profit"] < sig["entry_price"] < sig["stop_loss"]
+    assert sig["grade"] in {"A+", "A", "B"}
+    assert sig["risk_multiplier"] in {1.35, 1.0, 0.75}
+    assert sig["htf_bias"] == "BEARISH"
+
+    # Bullish HTF blocks SHORT
+    htf_bull = pd.DataFrame({"close": np.linspace(100.0, 220.0, 70)})
+    blocked = evaluate_spot_entry("BTC/USDT", df, allow_short=True, htf_df=htf_bull)
+    assert blocked["signal"] == "HOLD"
+    assert "HTF" in blocked["reason"]
+
+
+def test_position_sizer_short_leverage_and_correlation_guard() -> None:
+    from app.services.risk_manager import get_open_correlation_factor
+
+    # Short allowed in RISK_OFF with isolated leverage & dynamic confidence multiplier
+    res = calculate_position_size(
+        equity_usdt=100.0,
+        free_cash_usdt=100.0,
+        entry_price=100.0,
+        stop_loss=102.0,
+        risk_pct=1.0,
+        regime_zone="RISK_OFF",
+        side="SELL",
+        leverage=3.0,
+        confidence_multiplier=1.35,
+    )
+    assert res["allowed"] is True
+    assert res["side"] == "SELL"
+    assert res["leverage"] == 3.0
+    assert res["liquidation_price"] is not None and res["liquidation_price"] > 100.0
+    assert res["margin_usdt"] < res["notional_usdt"]
+
+    # Short blocked in RISK_ON
+    blocked = calculate_position_size(
+        equity_usdt=100.0,
+        free_cash_usdt=100.0,
+        entry_price=100.0,
+        stop_loss=102.0,
+        regime_zone="RISK_ON",
+        side="SELL",
+        leverage=2.0,
+    )
+    assert blocked["allowed"] is False
+
+    # Correlation guard scales down stacked same-direction positions
+    assert get_open_correlation_factor([], "SELL") == 1.0
+    assert get_open_correlation_factor([{"symbol": "BTC/USDT", "side": "SELL"}], "SELL") == 0.65
+    assert get_open_correlation_factor([{"symbol": "BTC/USDT", "side": "BUY"}], "SELL") == 1.0
+
+
+def test_backtester_two_way_short_and_leverage() -> None:
+    from app.services.backtester import run_backtest_on_df
+
+    n = 340
+    t = np.arange(n, dtype=float)
+    # Clean downtrend with oscillations so SHORT entries & exits trigger after EMA200 warmup
+    base = 400.0 - 0.35 * t + 3.8 * np.sin(t * 0.32)
+    df = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2026-01-01", periods=n, freq="1h", tz="UTC"),
+            "open": base + 0.3,
+            "high": base + 1.6,
+            "low": base - 1.6,
+            "close": base,
+            "volume": np.full(n, 500.0),
+        }
+    )
+
+    res = run_backtest_on_df(
+        "BTC/USDT",
+        df,
+        timeframe="1h",
+        initial_capital_usdt=100.0,
+        risk_pct=1.5,
+        fee_pct=0.05,
+        allow_short=True,
+        leverage=2.0,
+        dynamic_risk=True,
+    )
+    assert res["allow_short"] is True
+    assert res["leverage"] == 2.0
+    assert res["short_trades"] >= 1
+    assert any(tr["side"] == "SELL" for tr in res["trades"])
+
+
+def test_bot_runner_short_position_lifecycle(tmp_path: Path, monkeypatch) -> None:
+    from app.config import settings
+    from app.services import bot_runner
+
+    db_file = tmp_path / "short_life.db"
+    monkeypatch.setattr(settings, "database_path", str(db_file))
+    init_db(db_file)
+    set_state("initial_capital_usdt", "100.0")
+    monkeypatch.setattr(bot_runner, "send_telegram_message", lambda msg: {"sent": False})
+
+    # Insert an OPEN SHORT position: entry=100, SL=102, TP=95, qty=1.0, risk=2.0
+    with get_conn(db_file) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO positions (
+                symbol, side, status, quantity, entry_price, stop_loss, take_profit,
+                risk_usdt, entry_reason, regime_zone, regime_score, opened_at, leverage
+            ) VALUES ('BTC/USDT', 'SELL', 'OPEN', 1.0, 100.0, 102.0, 95.0, 2.0, 'test short', 'RISK_OFF', 20.0, ?, 2.0)
+            """,
+            (utc_now_iso(),),
+        )
+        conn.commit()
+        pos_id = int(cur.lastrowid)
+
+    # Close at TP (95.0) -> +5.0 USDT (+2.5R)
+    closed = bot_runner.close_position_by_id(pos_id, 95.0, "TAKE_PROFIT")
+    assert closed["side"] == "SELL"
+    assert closed["pnl_usdt"] == 5.0
+    assert closed["r_multiple"] == 2.5

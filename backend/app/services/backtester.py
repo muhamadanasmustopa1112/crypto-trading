@@ -4,7 +4,12 @@ from typing import Any, Dict, List
 
 import pandas as pd
 
-from app.services.strategy import MIN_BARS_REQUIRED, check_entry_at_index, compute_indicators
+from app.services.strategy import (
+    MIN_BARS_REQUIRED,
+    check_entry_at_index,
+    compute_indicators,
+    derive_htf_bias_series,
+)
 
 
 def _build_verdict(
@@ -68,22 +73,27 @@ def run_backtest_on_df(
     initial_capital_usdt: float = 62.5,
     risk_pct: float = 1.0,
     fee_pct: float = 0.1,
+    allow_short: bool = False,
+    leverage: float = 1.0,
+    dynamic_risk: bool = False,
 ) -> Dict[str, Any]:
     """
-    Bar-by-bar deterministic backtest of Strategy v2:
-    - Uses shared check_entry_at_index (EMA200 macro filter + EMA20/50 + RSI14 + Volume + 2.5R TP).
+    Bar-by-bar deterministic backtest of Strategy v3:
+    - Uses shared check_entry_at_index (MTF HTF filter + EMA200 + EMA20/50 + RSI14 + ADX + Volume + 2.5R TP).
+    - Supports Spot (LONG-only) and Isolated Futures 2-Way (LONG + SHORT + Leverage + Dynamic Setup Grading).
     - Conservative intra-bar fill: checks current stop_loss BEFORE take_profit on each bar.
     - After bar survives current SL without hitting TP, trails SL:
-        * +1.0R reached -> move SL to Breakeven (+0.2% fee buffer)
+        * +1.0R reached -> move SL to Breakeven (+2*fee buffer)
         * +1.6R reached -> move SL to +0.6R Trailing Lock
-    - Deducts spot fee on both entry and exit notional.
     """
     if len(df) < MIN_BARS_REQUIRED + 10:
         raise ValueError(f"Minimal {MIN_BARS_REQUIRED + 10} candle dibutuhkan untuk menjalankan backtest EMA200.")
 
     ind = compute_indicators(df).reset_index(drop=True)
+    htf_series = derive_htf_bias_series(ind, timeframe)
     start_idx = MIN_BARS_REQUIRED - 1
     fee_rate = max(0.0, fee_pct) / 100.0
+    lev = max(1.0, min(10.0, float(leverage or 1.0)))
 
     equity = float(initial_capital_usdt)
     peak_equity = equity
@@ -107,31 +117,42 @@ def run_backtest_on_df(
 
         # 1. Manage existing position
         if open_pos is not None:
+            side = open_pos["side"]
             cur_sl = open_pos["stop_loss"]
             tp = open_pos["take_profit"]
             exit_price: float | None = None
             exit_reason: str | None = None
 
-            if low <= cur_sl:
-                exit_price = cur_sl
-                exit_reason = open_pos["stop_label"]
-            elif high >= tp:
-                exit_price = tp
-                exit_reason = "TAKE_PROFIT"
+            if side == "BUY":
+                if low <= cur_sl:
+                    exit_price = cur_sl
+                    exit_reason = open_pos["stop_label"]
+                elif high >= tp:
+                    exit_price = tp
+                    exit_reason = "TAKE_PROFIT"
+            else:
+                if high >= cur_sl:
+                    exit_price = cur_sl
+                    exit_reason = open_pos["stop_label"]
+                elif low <= tp:
+                    exit_price = tp
+                    exit_reason = "TAKE_PROFIT"
 
             if exit_price is not None and exit_reason is not None:
                 qty = open_pos["quantity"]
                 entry = open_pos["entry_price"]
                 init_risk = open_pos["initial_risk_unit"]
                 exit_fee = (exit_price * qty) * fee_rate
-                gross_pnl = (exit_price - entry) * qty
+                gross_pnl = (exit_price - entry) * qty if side == "BUY" else (entry - exit_price) * qty
                 net_pnl = gross_pnl - open_pos["entry_fee"] - exit_fee
                 equity += gross_pnl - exit_fee
                 total_fees += exit_fee
 
-                r_mult = (exit_price - entry) / max(1e-9, init_risk)
+                r_mult = ((exit_price - entry) if side == "BUY" else (entry - exit_price)) / max(1e-9, init_risk)
                 trades.append(
                     {
+                        "side": side,
+                        "grade": open_pos.get("grade", "A"),
                         "entry_time": open_pos["entry_time"],
                         "exit_time": ts_iso,
                         "entry_price": round(entry, 4),
@@ -150,30 +171,45 @@ def run_backtest_on_df(
                 # Bar survived: apply Breakeven / Trailing Lock for subsequent bars
                 entry = open_pos["entry_price"]
                 init_risk = open_pos["initial_risk_unit"]
-                if high >= entry + 1.6 * init_risk:
-                    trail_sl = entry + 0.6 * init_risk
-                    if trail_sl > open_pos["stop_loss"]:
-                        open_pos["stop_loss"] = trail_sl
-                        open_pos["stop_label"] = "TRAILING_STOP"
-                elif high >= entry + 1.0 * init_risk:
-                    be_sl = entry * (1.0 + 2.0 * fee_rate)
-                    if be_sl > open_pos["stop_loss"]:
-                        open_pos["stop_loss"] = be_sl
-                        open_pos["stop_label"] = "BREAKEVEN_STOP"
+                if side == "BUY":
+                    if high >= entry + 1.6 * init_risk:
+                        trail_sl = entry + 0.6 * init_risk
+                        if trail_sl > open_pos["stop_loss"]:
+                            open_pos["stop_loss"] = trail_sl
+                            open_pos["stop_label"] = "TRAILING_STOP"
+                    elif high >= entry + 1.0 * init_risk:
+                        be_sl = entry * (1.0 + 2.0 * fee_rate)
+                        if be_sl > open_pos["stop_loss"]:
+                            open_pos["stop_loss"] = be_sl
+                            open_pos["stop_label"] = "BREAKEVEN_STOP"
+                else:
+                    if low <= entry - 1.6 * init_risk:
+                        trail_sl = entry - 0.6 * init_risk
+                        if trail_sl < open_pos["stop_loss"]:
+                            open_pos["stop_loss"] = trail_sl
+                            open_pos["stop_label"] = "TRAILING_STOP"
+                    elif low <= entry - 1.0 * init_risk:
+                        be_sl = entry * (1.0 - 2.0 * fee_rate)
+                        if be_sl < open_pos["stop_loss"]:
+                            open_pos["stop_loss"] = be_sl
+                            open_pos["stop_label"] = "BREAKEVEN_STOP"
 
         # 2. Check new entry if flat
         if open_pos is None and equity >= 5.0:
-            sig = check_entry_at_index(ind, i, symbol)
-            if sig["signal"] == "BUY":
+            htf_bias = str(htf_series.iloc[i]) if htf_series is not None else None
+            sig = check_entry_at_index(ind, i, symbol, allow_short=allow_short, htf_bias=htf_bias)
+            if sig["signal"] in {"BUY", "SELL"}:
+                side = sig["signal"]
                 entry_p = float(sig["entry_price"])
                 sl_p = float(sig["stop_loss"])
                 tp_p = float(sig["take_profit"])
-                risk_per_unit = entry_p - sl_p
+                risk_per_unit = (entry_p - sl_p) if side == "BUY" else (sl_p - entry_p)
                 if risk_per_unit > 0:
-                    risk_usdt = equity * (risk_pct / 100.0)
+                    mult = float(sig.get("risk_multiplier", 1.0)) if dynamic_risk else 1.0
+                    risk_usdt = equity * ((risk_pct * mult) / 100.0)
                     qty = risk_usdt / risk_per_unit
                     notional = qty * entry_p
-                    max_notional = equity * 0.95
+                    max_notional = equity * 0.95 * lev
                     if notional > max_notional:
                         qty = max_notional / entry_p
                         notional = qty * entry_p
@@ -183,6 +219,8 @@ def run_backtest_on_df(
                     total_fees += entry_fee
 
                     open_pos = {
+                        "side": side,
+                        "grade": sig.get("grade", "A"),
                         "entry_time": ts_iso,
                         "entry_price": entry_p,
                         "stop_loss": sl_p,
@@ -195,7 +233,10 @@ def run_backtest_on_df(
 
         mtm_equity = equity
         if open_pos is not None:
-            mtm_equity += (close - open_pos["entry_price"]) * open_pos["quantity"]
+            if open_pos["side"] == "BUY":
+                mtm_equity += (close - open_pos["entry_price"]) * open_pos["quantity"]
+            else:
+                mtm_equity += (open_pos["entry_price"] - close) * open_pos["quantity"]
 
         if mtm_equity > peak_equity:
             peak_equity = mtm_equity
@@ -214,17 +255,20 @@ def run_backtest_on_df(
         )
 
     if open_pos is not None:
+        side = open_pos["side"]
         qty = open_pos["quantity"]
         entry = open_pos["entry_price"]
         init_risk = open_pos["initial_risk_unit"]
         exit_fee = (last_price * qty) * fee_rate
-        gross_pnl = (last_price - entry) * qty
+        gross_pnl = (last_price - entry) * qty if side == "BUY" else (entry - last_price) * qty
         net_pnl = gross_pnl - open_pos["entry_fee"] - exit_fee
         equity += gross_pnl - exit_fee
         total_fees += exit_fee
-        r_mult = (last_price - entry) / max(1e-9, init_risk)
+        r_mult = ((last_price - entry) if side == "BUY" else (entry - last_price)) / max(1e-9, init_risk)
         trades.append(
             {
+                "side": side,
+                "grade": open_pos.get("grade", "A"),
                 "entry_time": open_pos["entry_time"],
                 "exit_time": ind.iloc[-1]["timestamp"].isoformat(),
                 "entry_price": round(entry, 4),
@@ -251,6 +295,8 @@ def run_backtest_on_df(
     total_trades = len(trades)
     wins = sum(1 for t in trades if t["pnl_usdt"] > 0)
     losses = total_trades - wins
+    long_trades = sum(1 for t in trades if t.get("side") == "BUY")
+    short_trades = sum(1 for t in trades if t.get("side") == "SELL")
     win_rate_pct = (wins / total_trades * 100.0) if total_trades > 0 else 0.0
 
     gross_profit = sum(t["pnl_usdt"] for t in trades if t["pnl_usdt"] > 0)
@@ -267,10 +313,15 @@ def run_backtest_on_df(
         max_dd_pct=max_drawdown_pct,
     )
 
+    mode_label = f"v3 MTF 2-Way ({lev:.1f}x)" if allow_short else "v3 MTF Spot (EMA200 + BE/Trail)"
+
     return {
         "symbol": symbol,
         "timeframe": timeframe,
-        "strategy_version": "v2 (EMA200 + BE/Trail)",
+        "strategy_version": mode_label,
+        "allow_short": allow_short,
+        "leverage": lev,
+        "dynamic_risk": dynamic_risk,
         "candles_analyzed": len(ind) - start_idx,
         "period_start": ind.iloc[start_idx]["timestamp"].isoformat(),
         "period_end": ind.iloc[-1]["timestamp"].isoformat(),
@@ -281,6 +332,8 @@ def run_backtest_on_df(
         "buy_and_hold_return_pct": round(buy_hold_return_pct, 2),
         "max_drawdown_pct": round(max_drawdown_pct, 2),
         "total_trades": total_trades,
+        "long_trades": long_trades,
+        "short_trades": short_trades,
         "wins": wins,
         "losses": losses,
         "win_rate_pct": round(win_rate_pct, 1),

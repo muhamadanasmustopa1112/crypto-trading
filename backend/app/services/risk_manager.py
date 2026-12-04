@@ -24,7 +24,7 @@ def get_account_summary(db_path: Optional[Path] = None) -> Dict[str, Any]:
             "SELECT realized_pnl_usdt, r_multiple FROM positions WHERE status = 'CLOSED'"
         ).fetchall()
         open_rows = conn.execute(
-            "SELECT quantity, entry_price FROM positions WHERE status = 'OPEN'"
+            "SELECT quantity, entry_price, COALESCE(leverage, 1.0) AS leverage FROM positions WHERE status = 'OPEN'"
         ).fetchall()
 
     realized_total = sum(float(r["realized_pnl_usdt"] or 0.0) for r in closed_rows)
@@ -34,7 +34,10 @@ def get_account_summary(db_path: Optional[Path] = None) -> Dict[str, Any]:
     gross_profit = sum(float(r["realized_pnl_usdt"] or 0.0) for r in closed_rows if float(r["realized_pnl_usdt"] or 0.0) > 0)
     gross_loss = abs(sum(float(r["realized_pnl_usdt"] or 0.0) for r in closed_rows if float(r["realized_pnl_usdt"] or 0.0) < 0))
 
-    allocated_cost = sum(float(r["quantity"]) * float(r["entry_price"]) for r in open_rows)
+    allocated_cost = sum(
+        (float(r["quantity"]) * float(r["entry_price"])) / max(1.0, float(r["leverage"] or 1.0))
+        for r in open_rows
+    )
     cash_equity = initial_capital + realized_total
     free_cash = max(0.0, cash_equity - allocated_cost)
 
@@ -185,6 +188,16 @@ def evaluate_circuit_breaker(
     }
 
 
+def get_open_correlation_factor(open_positions: List[Dict[str, Any]], side: str) -> float:
+    """Scale down risk when stacking same-direction positions across correlated crypto majors."""
+    same_dir = sum(1 for p in open_positions if str(p.get("side", "BUY")).upper() == side.upper())
+    if same_dir <= 0:
+        return 1.0
+    if same_dir == 1:
+        return 0.65
+    return 0.45
+
+
 def calculate_position_size(
     equity_usdt: float,
     free_cash_usdt: float,
@@ -192,36 +205,71 @@ def calculate_position_size(
     stop_loss: float,
     risk_pct: Optional[float] = None,
     regime_zone: str = "NEUTRAL",
+    side: str = "BUY",
+    leverage: float = 1.0,
+    confidence_multiplier: float = 1.0,
+    correlation_multiplier: float = 1.0,
 ) -> Dict[str, Any]:
-    """Risk-based spot position sizer modeled after position-sizer skill."""
-    if entry_price <= 0 or stop_loss <= 0 or stop_loss >= entry_price:
-        return {"allowed": False, "reason": "Invalid entry/stop_loss for long spot trade", "quantity": 0.0}
+    """Risk-based 2-way (Spot LONG & Isolated Futures LONG/SHORT) position sizer."""
+    side_u = side.upper()
+    lev = max(1.0, min(10.0, float(leverage or 1.0)))
+
+    if entry_price <= 0 or stop_loss <= 0:
+        return {"allowed": False, "reason": "Invalid entry/stop_loss price", "quantity": 0.0}
+    if side_u == "BUY" and stop_loss >= entry_price:
+        return {"allowed": False, "reason": "Invalid entry/stop_loss for long trade", "quantity": 0.0}
+    if side_u == "SELL" and stop_loss <= entry_price:
+        return {"allowed": False, "reason": "Invalid entry/stop_loss for short trade", "quantity": 0.0}
 
     eff_risk_pct = risk_pct if risk_pct is not None else settings.risk_per_trade_pct
-    if regime_zone == "NEUTRAL":
-        eff_risk_pct *= 0.75  # slightly smaller size in mixed regime
-    elif regime_zone == "RISK_OFF":
-        return {"allowed": False, "reason": "Regime is RISK_OFF; new entries blocked", "quantity": 0.0}
+    if side_u == "BUY":
+        if regime_zone == "NEUTRAL":
+            eff_risk_pct *= 0.75
+        elif regime_zone == "RISK_OFF":
+            return {"allowed": False, "reason": "Regime is RISK_OFF; new LONG entries blocked", "quantity": 0.0}
+    else:  # SELL / SHORT
+        if regime_zone == "NEUTRAL":
+            eff_risk_pct *= 0.75
+        elif regime_zone == "RISK_ON":
+            return {"allowed": False, "reason": "Regime is RISK_ON; new SHORT entries blocked", "quantity": 0.0}
+
+    eff_risk_pct *= max(0.25, min(1.5, float(confidence_multiplier)))
+    eff_risk_pct *= max(0.25, min(1.0, float(correlation_multiplier)))
 
     risk_usdt = equity_usdt * (eff_risk_pct / 100.0)
-    risk_per_unit = entry_price - stop_loss
+    risk_per_unit = (entry_price - stop_loss) if side_u == "BUY" else (stop_loss - entry_price)
     raw_qty = risk_usdt / risk_per_unit
     notional = raw_qty * entry_price
+    margin_required = notional / lev
 
-    # Cap notional to available free cash (95% buffer for spot fees/slippage)
-    max_affordable_notional = free_cash_usdt * 0.95
-    if max_affordable_notional < 5.0:
+    # Cap isolated margin to available free cash (95% buffer for fees/slippage)
+    max_affordable_margin = free_cash_usdt * 0.95
+    if max_affordable_margin < 5.0:
         return {"allowed": False, "reason": "Insufficient free cash (<5 USDT)", "quantity": 0.0}
 
+    max_affordable_notional = max_affordable_margin * lev
     if notional > max_affordable_notional:
         raw_qty = max_affordable_notional / entry_price
         notional = raw_qty * entry_price
+        margin_required = notional / lev
         risk_usdt = raw_qty * risk_per_unit
+
+    liq_price: Optional[float] = None
+    if lev > 1.0:
+        # Approximate isolated liquidation price (90% margin wipe buffer)
+        if side_u == "BUY":
+            liq_price = round(entry_price * max(0.0, 1.0 - (0.9 / lev)), 4)
+        else:
+            liq_price = round(entry_price * (1.0 + (0.9 / lev)), 4)
 
     return {
         "allowed": True,
+        "side": side_u,
+        "leverage": round(lev, 2),
         "quantity": round(raw_qty, 6),
         "notional_usdt": round(notional, 4),
+        "margin_usdt": round(margin_required, 4),
+        "liquidation_price": liq_price,
         "risk_usdt": round(risk_usdt, 4),
         "risk_pct_effective": round((risk_usdt / equity_usdt) * 100.0, 2) if equity_usdt > 0 else 0.0,
     }

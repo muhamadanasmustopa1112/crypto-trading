@@ -618,10 +618,12 @@ export default function App() {
                   className={`rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold ${
                     chartData?.evaluation.signal === "BUY"
                       ? "border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300"
+                      : chartData?.evaluation.signal === "SELL"
+                      ? "border-rose-300 bg-rose-50 text-rose-700 dark:border-rose-800 dark:bg-rose-950/50 dark:text-rose-300"
                       : "border-slate-300 bg-slate-100 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
                   }`}
                 >
-                  {chartData?.evaluation.signal || "HOLD"}
+                  {chartData?.evaluation.signal === "SELL" ? "SHORT" : chartData?.evaluation.signal || "HOLD"}
                 </span>
               </div>
               <div className="flex items-center gap-1">
@@ -976,10 +978,13 @@ export default function App() {
                             className={`rounded px-1.5 py-0.5 text-[11px] ${
                               item.signal === "BUY"
                                 ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300"
+                                : item.signal === "SELL"
+                                ? "bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300"
                                 : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
                             }`}
                           >
-                            {item.signal}
+                            {item.signal === "SELL" ? "SHORT" : item.signal}
+                            {item.grade ? ` [${item.grade}]` : ""}
                           </span>
                         </td>
                         <td className="py-3 text-slate-600 dark:text-slate-300">{item.reason}</td>
@@ -1278,6 +1283,44 @@ export default function App() {
                 />
                 <span>Bypass Regime Gate (izinkan auto-entry meski RISK_OFF untuk eksperimen)</span>
               </label>
+
+              <div className="space-y-2 rounded-md border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                  Mode Strategi v3 (MTF + Futures 2-Arah Dry-Run)
+                </div>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(rtForm.allow_short)}
+                    onChange={(e) => setRtForm({ ...rtForm, allow_short: e.target.checked })}
+                    className="rounded border-slate-300"
+                  />
+                  <span>Aktifkan SHORT (2-Arah: Long saat Bull, Short saat Bear/RISK_OFF)</span>
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={rtForm.dynamic_risk ?? true}
+                    onChange={(e) => setRtForm({ ...rtForm, dynamic_risk: e.target.checked })}
+                    className="rounded border-slate-300"
+                  />
+                  <span>Dynamic Risk Sizing (Setup Grade A+ 1.35x / A 1.0x / B 0.75x)</span>
+                </label>
+                {rtForm.allow_short && (
+                  <div className="flex items-center gap-2 pt-1">
+                    <label className="font-medium">Leverage Isolated (1x–5x):</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={5}
+                      step={0.5}
+                      value={rtForm.leverage ?? 1}
+                      onChange={(e) => setRtForm({ ...rtForm, leverage: Number(e.target.value) })}
+                      className="w-20 rounded border border-slate-300 px-2 py-1 font-mono dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </div>
+                )}
+              </div>
                 </div>
               ) : (
                 <LlmSettingsSection

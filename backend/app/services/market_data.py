@@ -126,19 +126,75 @@ class BinancePublicClient:
         return float(last)
 
 
-def fetch_binance_funding_rates(symbols: Optional[List[str]] = None) -> Dict[str, float]:
-    """Best-effort fetch of latest perpetual funding rates from Binance public fapi."""
+def _to_okx_swap_inst(symbol: str) -> str:
+    clean = symbol.replace("/", "").upper()
+    if clean.endswith("USDT"):
+        return f"{clean[:-4]}-USDT-SWAP"
+    return f"{clean}-USDT-SWAP"
+
+
+def fetch_okx_funding_rates(symbols: Optional[List[str]] = None) -> Dict[str, float]:
+    """Fetch latest perpetual swap funding rates from OKX public API (works on US VPS)."""
     targets = symbols or ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
     rates: Dict[str, float] = {}
     try:
         with httpx.Client(timeout=8.0) as client:
+            for sym in targets:
+                inst_id = _to_okx_swap_inst(sym)
+                resp = client.get(
+                    "https://www.okx.com/api/v5/public/funding-rate",
+                    params={"instId": inst_id},
+                )
+                resp.raise_for_status()
+                rows = resp.json().get("data") or []
+                if rows and rows[0].get("fundingRate") is not None:
+                    rates[sym] = float(rows[0]["fundingRate"])
+    except Exception:
+        return rates
+    return rates
+
+
+def fetch_perp_open_interest(symbols: Optional[List[str]] = None) -> Dict[str, float]:
+    """Best-effort fetch of perpetual Open Interest (USD) via OKX public API."""
+    targets = symbols or ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+    oi_map: Dict[str, float] = {}
+    try:
+        with httpx.Client(timeout=8.0) as client:
+            for sym in targets:
+                inst_id = _to_okx_swap_inst(sym)
+                resp = client.get(
+                    "https://www.okx.com/api/v5/public/open-interest",
+                    params={"instType": "SWAP", "instId": inst_id},
+                )
+                resp.raise_for_status()
+                rows = resp.json().get("data") or []
+                if rows and rows[0].get("oiUsd") is not None:
+                    oi_map[sym] = float(rows[0]["oiUsd"])
+    except Exception:
+        return oi_map
+    return oi_map
+
+
+def fetch_binance_funding_rates(symbols: Optional[List[str]] = None) -> Dict[str, float]:
+    """Best-effort fetch of perpetual funding rates: Binance fapi first, OKX SWAP fallback."""
+    targets = symbols or ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+    rates: Dict[str, float] = {}
+    try:
+        with httpx.Client(timeout=6.0) as client:
             resp = client.get("https://fapi.binance.com/fapi/v1/premiumIndex")
             resp.raise_for_status()
             data = resp.json()
-            by_sym = {row["symbol"]: float(row["lastFundingRate"]) for row in data if "symbol" in row and "lastFundingRate" in row}
+            by_sym = {
+                row["symbol"]: float(row["lastFundingRate"])
+                for row in data
+                if "symbol" in row and "lastFundingRate" in row
+            }
             for s in targets:
                 if s in by_sym:
                     rates[s] = by_sym[s]
     except Exception:
-        return {}
+        rates = {}
+
+    if not rates:
+        return fetch_okx_funding_rates(targets)
     return rates

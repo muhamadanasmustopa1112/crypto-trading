@@ -82,6 +82,11 @@ def init_db(db_path: Optional[Path] = None) -> None:
             );
             """
         )
+        # Idempotent schema upgrade for existing DBs (add leverage column)
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(positions)").fetchall()}
+        if "leverage" not in cols:
+            conn.execute("ALTER TABLE positions ADD COLUMN leverage REAL NOT NULL DEFAULT 1.0")
+
         # Initialize default bot_state keys if missing
         defaults = {
             "auto_running": "false",

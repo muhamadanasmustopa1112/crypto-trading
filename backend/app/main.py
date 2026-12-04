@@ -34,7 +34,7 @@ from app.services.llm_analyst import (
 )
 from app.services.market_data import BinancePublicClient
 from app.services.risk_manager import calculate_position_size, evaluate_circuit_breaker, get_account_summary
-from app.services.strategy import compute_indicators, evaluate_spot_entry
+from app.services.strategy import HTF_MAP, compute_indicators, evaluate_spot_entry
 from app.services.telegram_notifier import is_telegram_configured, send_telegram_message
 
 
@@ -110,6 +110,9 @@ class RuntimeSettingsRequest(BaseModel):
     risk_per_trade_pct: float
     max_open_positions: int
     ignore_regime_gate: bool
+    allow_short: bool = False
+    leverage: float = 1.0
+    dynamic_risk: bool = True
 
 
 class SimulateBuyRequest(BaseModel):
@@ -126,6 +129,9 @@ class BacktestRequest(BaseModel):
     initial_capital_usdt: float = 62.5
     risk_pct: float = 1.0
     fee_pct: float = 0.1
+    allow_short: bool = False
+    leverage: float = 1.0
+    dynamic_risk: bool = True
 
 
 class LlmSettingsRequest(BaseModel):
@@ -161,6 +167,9 @@ def _get_runtime_config() -> Dict[str, Any]:
         "risk_per_trade_pct": float(get_state("risk_per_trade_pct", str(settings.risk_per_trade_pct))),
         "max_open_positions": int(float(get_state("max_open_positions", str(settings.max_open_positions)))),
         "ignore_regime_gate": get_state("ignore_regime_gate", "false") == "true",
+        "allow_short": get_state("allow_short", "false") == "true",
+        "leverage": float(get_state("leverage", "1.0") or "1.0"),
+        "dynamic_risk": get_state("dynamic_risk", "true") == "true",
     }
 
 
@@ -190,8 +199,11 @@ def get_overview() -> Dict[str, Any]:
     unrealized_total = 0.0
     for pos in open_rows:
         sym = pos["symbol"]
-        last_price = tickers.get(sym, {}).get("last", pos["entry_price"])
-        unrealized_total += (float(last_price) - float(pos["entry_price"])) * float(pos["quantity"])
+        side = str(pos.get("side") or "BUY").upper()
+        last_price = float(tickers.get(sym, {}).get("last", pos["entry_price"]))
+        entry_p = float(pos["entry_price"])
+        qty = float(pos["quantity"])
+        unrealized_total += (last_price - entry_p) * qty if side == "BUY" else (entry_p - last_price) * qty
 
     total_equity = summary["cash_equity_usdt"] + unrealized_total
 
@@ -204,6 +216,9 @@ def get_overview() -> Dict[str, Any]:
         "pairs": rt["pairs_list"],
         "timeframe": rt["timeframe"],
         "ignore_regime_gate": rt["ignore_regime_gate"],
+        "allow_short": rt["allow_short"],
+        "leverage": rt["leverage"],
+        "dynamic_risk": rt["dynamic_risk"],
         "tickers": tickers,
         "account": {
             **summary,
@@ -233,16 +248,18 @@ def get_positions() -> Dict[str, List[Dict[str, Any]]]:
 
     for pos in open_rows:
         sym = pos["symbol"]
-        current_price = tickers.get(sym, {}).get("last", pos["entry_price"])
+        side = str(pos.get("side") or "BUY").upper()
+        current_price = float(tickers.get(sym, {}).get("last", pos["entry_price"]))
         entry = float(pos["entry_price"])
         stop = float(pos["stop_loss"])
         qty = float(pos["quantity"])
-        unrealized = (float(current_price) - entry) * qty
+        unrealized = (current_price - entry) * qty if side == "BUY" else (entry - current_price) * qty
         risk_usdt = float(pos.get("risk_usdt") or 0.0)
-        risk_unit = (risk_usdt / qty) if (risk_usdt > 0 and qty > 0) else max(1e-9, entry - stop)
-        pos["current_price"] = round(float(current_price), 4)
+        raw_dist = (entry - stop) if side == "BUY" else (stop - entry)
+        risk_unit = (risk_usdt / qty) if (risk_usdt > 0 and qty > 0) else max(1e-9, abs(raw_dist))
+        pos["current_price"] = round(current_price, 4)
         pos["unrealized_pnl_usdt"] = round(unrealized, 4)
-        pos["unrealized_r"] = round((float(current_price) - entry) / risk_unit, 2)
+        pos["unrealized_r"] = round(((current_price - entry) if side == "BUY" else (entry - current_price)) / risk_unit, 2)
 
     return {"open": open_rows, "closed": closed_rows}
 
@@ -298,6 +315,8 @@ def update_runtime_settings(body: RuntimeSettingsRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="Max open positions antara 1 - 10")
     if body.timeframe not in {"5m", "15m", "1h", "4h", "1d"}:
         raise HTTPException(status_code=400, detail="Timeframe tidak didukung")
+    if not (1.0 <= body.leverage <= 5.0):
+        raise HTTPException(status_code=400, detail="Leverage isolated harus antara 1x - 5x")
 
     pairs = [p.strip().upper() for p in body.trading_pairs.split(",") if p.strip()]
     if not pairs:
@@ -309,7 +328,14 @@ def update_runtime_settings(body: RuntimeSettingsRequest) -> Dict[str, Any]:
     set_state("risk_per_trade_pct", str(round(body.risk_per_trade_pct, 2)))
     set_state("max_open_positions", str(body.max_open_positions))
     set_state("ignore_regime_gate", "true" if body.ignore_regime_gate else "false")
-    add_log("INFO", "settings", f"Updated runtime settings: pairs={','.join(pairs)}, tf={body.timeframe}, risk={body.risk_per_trade_pct}%")
+    set_state("allow_short", "true" if body.allow_short else "false")
+    set_state("leverage", str(round(body.leverage, 2)))
+    set_state("dynamic_risk", "true" if body.dynamic_risk else "false")
+    add_log(
+        "INFO",
+        "settings",
+        f"Updated runtime settings: pairs={','.join(pairs)}, tf={body.timeframe}, risk={body.risk_per_trade_pct}%, short={body.allow_short}, lev={body.leverage}x",
+    )
     return _get_runtime_config()
 
 
@@ -324,8 +350,16 @@ def get_market_chart(symbol: str = "BTC/USDT", timeframe: str = "", limit: int =
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Gagal mengambil chart {symbol}: {exc}")
 
+    htf_df = None
+    htf_tf = HTF_MAP.get(tf)
+    if htf_tf:
+        try:
+            htf_df = client.fetch_ohlcv_df(symbol, timeframe=htf_tf, limit=80)
+        except Exception:
+            htf_df = None
+
     ind = compute_indicators(df).tail(limit)
-    sig = evaluate_spot_entry(symbol, df)
+    sig = evaluate_spot_entry(symbol, df, allow_short=rt["allow_short"], htf_df=htf_df)
     candles = []
     for _, row in ind.iterrows():
         candles.append(
@@ -365,7 +399,14 @@ def get_scanner() -> Dict[str, Any]:
     for sym in rt["pairs_list"]:
         try:
             df = client.fetch_ohlcv_df(sym, timeframe=rt["timeframe"], limit=250)
-            sig = evaluate_spot_entry(sym, df)
+            htf_df = None
+            htf_tf = HTF_MAP.get(rt["timeframe"])
+            if htf_tf:
+                try:
+                    htf_df = client.fetch_ohlcv_df(sym, timeframe=htf_tf, limit=80)
+                except Exception:
+                    htf_df = None
+            sig = evaluate_spot_entry(sym, df, allow_short=rt["allow_short"], htf_df=htf_df)
             ind = compute_indicators(df).iloc[-1]
             results.append(
                 {
@@ -376,6 +417,8 @@ def get_scanner() -> Dict[str, Any]:
                     "ema200": round(float(ind["ema200"]), 4),
                     "rsi14": round(float(ind["rsi14"]), 1) if ind["rsi14"] == ind["rsi14"] else 50.0,
                     "signal": sig["signal"],
+                    "grade": sig.get("grade"),
+                    "htf_bias": sig.get("htf_bias"),
                     "reason": sig["reason"],
                 }
             )
@@ -457,6 +500,8 @@ def run_backtest(body: BacktestRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail="Risk per trade antara 0.1% - 10%")
     if not (0.0 <= body.fee_pct <= 1.0):
         raise HTTPException(status_code=400, detail="Fee harus antara 0% - 1%")
+    if not (1.0 <= body.leverage <= 5.0):
+        raise HTTPException(status_code=400, detail="Leverage isolated harus antara 1x - 5x")
 
     # Cap 15m window to 30 days to keep fetch fast (~3000 candles)
     effective_days = min(body.days, 30) if body.timeframe == "15m" else body.days
@@ -475,6 +520,9 @@ def run_backtest(body: BacktestRequest) -> Dict[str, Any]:
             initial_capital_usdt=body.initial_capital_usdt,
             risk_pct=body.risk_pct,
             fee_pct=body.fee_pct,
+            allow_short=body.allow_short,
+            leverage=body.leverage,
+            dynamic_risk=body.dynamic_risk,
         )
         result["requested_days"] = body.days
         result["effective_days"] = effective_days

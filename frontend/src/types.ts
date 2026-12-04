@@ -149,6 +149,8 @@ export interface ScannerItem {
   ema200?: number;
   rsi14?: number;
   signal: string;
+  grade?: string;
+  htf_bias?: string;
   reason: string;
 }
 
@@ -160,6 +162,9 @@ export interface RuntimeSettings {
   risk_per_trade_pct: number;
   max_open_positions: number;
   ignore_regime_gate: boolean;
+  allow_short: boolean;
+  leverage: number;
+  dynamic_risk: boolean;
 }
 
 export interface EquityCurvePoint {
@@ -169,6 +174,8 @@ export interface EquityCurvePoint {
 }
 
 export interface BacktestTrade {
+  side?: string;
+  grade?: string;
   entry_time: string;
   exit_time: string;
   entry_price: number;
@@ -186,6 +193,9 @@ export interface BacktestResult {
   symbol: string;
   timeframe: string;
   strategy_version?: string;
+  allow_short?: boolean;
+  leverage?: number;
+  dynamic_risk?: boolean;
   candles_analyzed: number;
   period_start: string;
   period_end: string;
@@ -198,6 +208,8 @@ export interface BacktestResult {
   buy_and_hold_return_pct: number;
   max_drawdown_pct: number;
   total_trades: number;
+  long_trades?: number;
+  short_trades?: number;
   wins: number;
   losses: number;
   win_rate_pct: number;

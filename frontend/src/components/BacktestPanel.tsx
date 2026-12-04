@@ -38,8 +38,11 @@ export function BacktestPanel({ pairs, defaultSymbol, defaultCapital }: Backtest
   const [symbol, setSymbol] = useState<string>(defaultSymbol || "BTC/USDT");
   const [timeframe, setTimeframe] = useState<string>("1h");
   const [days, setDays] = useState<number>(90);
-  const [riskPct, setRiskPct] = useState<string>("1.0");
-  const [feePct, setFeePct] = useState<string>("0.1");
+  const [riskPct, setRiskPct] = useState<string>("1.5");
+  const [feePct, setFeePct] = useState<string>("0.05");
+  const [allowShort, setAllowShort] = useState<boolean>(true);
+  const [leverage, setLeverage] = useState<string>("2");
+  const [dynamicRisk, setDynamicRisk] = useState<boolean>(true);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<BacktestResult | null>(null);
@@ -63,6 +66,9 @@ export function BacktestPanel({ pairs, defaultSymbol, defaultCapital }: Backtest
           initial_capital_usdt: defaultCapital || 62.5,
           risk_pct: parseFloat(riskPct) || 1.0,
           fee_pct: parseFloat(feePct) || 0.1,
+          allow_short: allowShort,
+          leverage: allowShort ? Math.max(1, Math.min(5, parseFloat(leverage) || 1)) : 1,
+          dynamic_risk: dynamicRisk,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -170,7 +176,7 @@ export function BacktestPanel({ pairs, defaultSymbol, defaultCapital }: Backtest
             onChange={(e) => setDays(Number(e.target.value))}
             className="w-full cursor-pointer rounded border border-slate-300 bg-white px-2 py-1.5 font-mono dark:border-slate-700 dark:bg-[#0E1223]"
           >
-            {[30, 60, 90, 180].map((d) => (
+            {[30, 60, 90, 180, 365].map((d) => (
               <option key={d} value={d}>
                 {d} hari
               </option>
@@ -216,6 +222,43 @@ export function BacktestPanel({ pairs, defaultSymbol, defaultCapital }: Backtest
             <Play className="h-3.5 w-3.5" />
             {loading ? "Menguji..." : "Jalankan Backtest"}
           </button>
+        </div>
+
+        <div className="col-span-2 flex flex-wrap items-center gap-4 border-t border-slate-200 pt-2.5 sm:col-span-6 dark:border-slate-800">
+          <label className="flex cursor-pointer items-center gap-1.5 font-medium text-slate-700 dark:text-slate-200">
+            <input
+              type="checkbox"
+              checked={allowShort}
+              onChange={(e) => setAllowShort(e.target.checked)}
+              className="rounded border-slate-300"
+            />
+            <span>Mode Futures 2-Arah (LONG + SHORT)</span>
+          </label>
+          {allowShort && (
+            <label className="flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+              <span>Leverage Isolated:</span>
+              <select
+                value={leverage}
+                onChange={(e) => setLeverage(e.target.value)}
+                className="cursor-pointer rounded border border-slate-300 bg-white px-2 py-0.5 font-mono dark:border-slate-700 dark:bg-[#0E1223]"
+              >
+                {["1", "2", "3", "5"].map((lv) => (
+                  <option key={lv} value={lv}>
+                    {lv}x
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <label className="flex cursor-pointer items-center gap-1.5 text-slate-600 dark:text-slate-300">
+            <input
+              type="checkbox"
+              checked={dynamicRisk}
+              onChange={(e) => setDynamicRisk(e.target.checked)}
+              className="rounded border-slate-300"
+            />
+            <span>Dynamic Risk (Grade A+ 1.35x / A 1.0x / B 0.75x)</span>
+          </label>
         </div>
       </div>
 
@@ -386,6 +429,7 @@ export function BacktestPanel({ pairs, defaultSymbol, defaultCapital }: Backtest
               <table className="w-full text-left text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                    <th className="pb-2 font-medium">Arah</th>
                     <th className="pb-2 font-medium">Entry</th>
                     <th className="pb-2 font-medium">Exit</th>
                     <th className="pb-2 font-medium">Harga (Entry → Exit)</th>
@@ -397,6 +441,17 @@ export function BacktestPanel({ pairs, defaultSymbol, defaultCapital }: Backtest
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {result.trades.slice(0, 40).map((t, idx) => (
                     <tr key={`${t.entry_time}-${idx}`}>
+                      <td className="py-2 font-mono text-[11px] font-semibold">
+                        <span
+                          className={`rounded px-1.5 py-0.5 ${
+                            t.side === "SELL"
+                              ? "bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300"
+                              : "bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300"
+                          }`}
+                        >
+                          {t.side === "SELL" ? "SHORT" : "LONG"} {t.grade ? `[${t.grade}]` : ""}
+                        </span>
+                      </td>
                       <td className="py-2 font-mono text-[11px] text-slate-500 dark:text-slate-400">{fmtTime(t.entry_time)}</td>
                       <td className="py-2 font-mono text-[11px] text-slate-500 dark:text-slate-400">{fmtTime(t.exit_time)}</td>
                       <td className="py-2 font-mono tabular-nums">
